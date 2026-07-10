@@ -179,33 +179,32 @@ class SosService {
       return null;
     }
 
-    // Essayer d'abord avec un timeout de 10s (GPS haute précision peut bloquer).
+    // Position la plus précise possible (GPS + capteurs), timeout 15s.
     try {
-      debugPrint('[SOS] Tentative GPS haute précision (timeout 10s)…');
+      debugPrint('[SOS] Tentative GPS précision maximale (timeout 15s)…');
+      final pos = await Geolocator.getCurrentPosition(
+        locationSettings: _bestLocationSettings(
+          timeLimit: const Duration(seconds: 15),
+        ),
+      );
+      debugPrint('[SOS] Position précise obtenue : $pos (accuracy=${pos.accuracy}m)');
+      return pos;
+    } catch (e) {
+      debugPrint('[SOS] GPS précision max échoué/timeout : $e. Tentative haute précision…');
+    }
+
+    // Fallback : haute précision avec timeout un peu plus court.
+    try {
       final pos = await Geolocator.getCurrentPosition(
         locationSettings: const LocationSettings(
           accuracy: LocationAccuracy.high,
-          timeLimit: Duration(seconds: 10),
+          timeLimit: Duration(seconds: 8),
         ),
       );
-      debugPrint('[SOS] Position haute précision obtenue : $pos');
+      debugPrint('[SOS] Position haute précision obtenue : $pos (accuracy=${pos.accuracy}m)');
       return pos;
     } catch (e) {
-      debugPrint('[SOS] GPS haute précision échoué/timeout : $e. Tentative basse précision…');
-    }
-
-    // Fallback : position basse précision avec timeout court.
-    try {
-      final pos = await Geolocator.getCurrentPosition(
-        locationSettings: const LocationSettings(
-          accuracy: LocationAccuracy.low,
-          timeLimit: Duration(seconds: 5),
-        ),
-      );
-      debugPrint('[SOS] Position basse précision obtenue : $pos');
-      return pos;
-    } catch (e) {
-      debugPrint('[SOS] GPS basse précision échoué : $e. Tentative dernière position connue…');
+      debugPrint('[SOS] GPS haute précision échoué : $e. Tentative dernière position connue…');
     }
 
     // Dernier recours : dernière position connue (peut être ancienne mais utilisable).
@@ -219,6 +218,31 @@ class SosService {
     }
   }
 
+  /// Réglages GPS pour la meilleure précision disponible sur la plateforme.
+  static LocationSettings _bestLocationSettings({required Duration timeLimit}) {
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      return AndroidSettings(
+        accuracy: LocationAccuracy.best,
+        distanceFilter: 0,
+        forceLocationManager: false,
+        timeLimit: timeLimit,
+      );
+    }
+    if (defaultTargetPlatform == TargetPlatform.iOS ||
+        defaultTargetPlatform == TargetPlatform.macOS) {
+      return AppleSettings(
+        accuracy: LocationAccuracy.best,
+        activityType: ActivityType.otherNavigation,
+        distanceFilter: 0,
+        pauseLocationUpdatesAutomatically: false,
+        timeLimit: timeLimit,
+      );
+    }
+    return LocationSettings(
+      accuracy: LocationAccuracy.best,
+      timeLimit: timeLimit,
+    );
+  }
 
   /// Normalise un numéro Madagascar local (0XXXXXXXXX) → international (+261XXXXXXXXX).
   /// Les numéros déjà en +261 ou au bon format sont retournés tels quels.

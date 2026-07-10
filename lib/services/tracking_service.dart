@@ -8,6 +8,12 @@ import 'package:http/http.dart' as http;
 
 import 'user_preferences_service.dart';
 
+/// Client API Beacon — aligné sur `server.js`.
+///
+/// - `POST /api/devices` body `{ androidId, displayName? }`
+///   → `{ uuid, trackingUrl }`
+/// - `GET  /api/track/:uuid`
+/// - `POST /api/track/:uuid/position` body `{ latitude, longitude, accuracy?, sosActive? }`
 class TrackingService {
   TrackingService({UserPreferencesService? preferencesService})
       : _preferencesService = preferencesService ?? UserPreferencesService();
@@ -20,84 +26,101 @@ class TrackingService {
   Timer? _pushTimer;
   http.Client? _httpClient;
 
-
   // --------------------------------------------------
-  // Android ID
+  // Identifiant appareil envoyé à POST /api/devices (champ androidId)
   // --------------------------------------------------
 
-  /// Récupère l'identifiant stable de l'appareil (Settings.Secure.ANDROID_ID).
-  /// Si indisponible, génère un ID local unique en fallback.
+  /// 1. ANDROID_ID natif si disponible
+  /// 2. sinon UUID v4 unique persisté dans SharedPreferences
   Future<String> getAndroidId() async {
     try {
       final id = await _simChannel.invokeMethod<String>('getAndroidId');
-      if (id != null && id.isNotEmpty) return id;
+      if (id != null && id.trim().isNotEmpty) {
+        final nativeId = id.trim();
+        debugPrint('[Tracking] androidId natif : $nativeId');
+        return nativeId;
+      }
+      debugPrint('[Tracking] ANDROID_ID natif vide — fallback local');
     } catch (e) {
-      debugPrint('[Tracking] Erreur getAndroidId : $e');
+      debugPrint('[Tracking] Erreur getAndroidId natif : $e — fallback local');
     }
-    // Fallback si l'ID natif est null (ex: émulateur)
-    return await _preferencesService.getOrGenerateDeviceId();
+
+    final localId = await _preferencesService.getOrGenerateDeviceId();
+    debugPrint('[Tracking] androidId local persisté : $localId');
+    return localId;
   }
 
   // --------------------------------------------------
-  // Enregistrement du device / récupération de l'UUID
+  // Enregistrement device → TrackingLink.uuid
   // --------------------------------------------------
 
-  /// Retourne le tracking UUID persisté, ou en obtient un nouveau depuis le backend.
-  /// Stratégie : réutiliser le même UUID (lien permanent par appareil).
+  /// Retourne l'UUID du lien de tracking.
+  /// Réutilise le cache local, sinon `POST /api/devices` avec l'`androidId`.
   Future<String?> resolveTrackingUuid() async {
-    // 1. UUID déjà en cache ?
     final cached = await _preferencesService.getTrackingUuid();
     if (cached != null && cached.isNotEmpty) {
       debugPrint('[Tracking] UUID en cache : $cached');
       return cached;
     }
 
-    // 2. Récupérer l'android_id.
     final androidId = await getAndroidId();
     if (androidId.isEmpty) {
-      debugPrint('[Tracking] android_id indisponible');
+      debugPrint('[Tracking] androidId indisponible');
       return null;
     }
 
-    // 3. Enregistrer le device sur le backend → obtenir l'UUID du TrackingLink.
+    debugPrint('[Tracking] POST /api/devices androidId=$androidId');
+
     try {
       final response = await http
           .post(
             Uri.parse('$_baseUrl/api/devices'),
             headers: {'Content-Type': 'application/json'},
-            body: jsonEncode({'androidId': androidId}),
+            body: jsonEncode({
+              'androidId': androidId,
+              'displayName': 'Beacon SOS',
+            }),
           )
           .timeout(const Duration(seconds: 10));
 
       if (response.statusCode == 200 || response.statusCode == 201) {
-        final body = jsonDecode(response.body) as Map<String, dynamic>;
-        final uuid = body['uuid'] as String?;
-        final url = body['trackingUrl'] as String?;
-        if (uuid != null && uuid.isNotEmpty) {
-          await _preferencesService.saveTrackingUuid(uuid);
-          if (url != null && url.isNotEmpty) {
-            await _preferencesService.saveTrackingUrl(url);
-          }
-          debugPrint('[Tracking] UUID obtenu et sauvegardé : $uuid');
-          return uuid;
+        final body = jsonDecode(response.body);
+        if (body is! Map<String, dynamic>) {
+          debugPrint('[Tracking] Réponse devices invalide : ${response.body}');
+          return null;
         }
-        debugPrint('[Tracking] Réponse backend sans UUID : ${response.body}');
-        return null;
-      } else {
-        debugPrint('[Tracking] Erreur backend ${response.statusCode} : ${response.body}');
-        return null;
+
+        final uuid = body['uuid'] as String?;
+        final trackingUrl = body['trackingUrl'] as String?;
+
+        if (uuid == null || uuid.isEmpty) {
+          debugPrint('[Tracking] Réponse sans uuid : ${response.body}');
+          return null;
+        }
+
+        await _preferencesService.saveTrackingUuid(uuid);
+        if (trackingUrl != null && trackingUrl.isNotEmpty) {
+          await _preferencesService.saveTrackingUrl(trackingUrl);
+        }
+
+        debugPrint('[Tracking] Device enregistré → uuid=$uuid url=$trackingUrl');
+        return uuid;
       }
+
+      debugPrint(
+        '[Tracking] Erreur POST /api/devices ${response.statusCode} : ${response.body}',
+      );
+      return null;
     } catch (e) {
-      debugPrint('[Tracking] Erreur réseau registerDevice : $e');
+      debugPrint('[Tracking] Erreur réseau POST /api/devices : $e');
       return null;
     }
   }
 
   // --------------------------------------------------
-  // Push périodique de position
+  // Push périodique — POST /api/track/:uuid/position
   // --------------------------------------------------
 
-  /// Démarre le push GPS toutes les [intervalSeconds] secondes.
   void startTracking({int intervalSeconds = 10}) {
     _pushTimer?.cancel();
     _httpClient?.close();
@@ -106,11 +129,9 @@ class TrackingService {
     _pushTimer = Timer.periodic(Duration(seconds: intervalSeconds), (_) {
       _pushCurrentPosition(sosActive: true);
     });
-    // Premier push immédiat.
     _pushCurrentPosition(sosActive: true);
   }
 
-  /// Arrête le push GPS.
   void stopTracking() {
     _pushTimer?.cancel();
     _pushTimer = null;
@@ -123,14 +144,16 @@ class TrackingService {
 
   Future<void> _pushCurrentPosition({required bool sosActive}) async {
     final uuid = await _preferencesService.getTrackingUuid();
-    if (uuid == null) return;
+    if (uuid == null || uuid.isEmpty) {
+      debugPrint('[Tracking] Pas d\'UUID — push ignoré');
+      return;
+    }
 
     Position? position;
     try {
       position = await Geolocator.getCurrentPosition(
-        locationSettings: const LocationSettings(
-          accuracy: LocationAccuracy.high,
-          timeLimit: Duration(seconds: 8),
+        locationSettings: _bestLocationSettings(
+          timeLimit: const Duration(seconds: 10),
         ),
       );
     } catch (_) {
@@ -144,27 +167,31 @@ class TrackingService {
 
     if (position == null) return;
 
+    final payload = <String, dynamic>{
+      'latitude': position.latitude,
+      'longitude': position.longitude,
+      'accuracy': position.accuracy,
+      'sosActive': sosActive,
+    };
+
     try {
       final postFn = _httpClient?.post ?? http.post;
       final response = await postFn(
         Uri.parse('$_baseUrl/api/track/$uuid/position'),
         headers: {'Content-Type': 'application/json'},
-        body: jsonEncode({
-          'latitude': position.latitude,
-          'longitude': position.longitude,
-          'accuracy': position.accuracy,
-          'sosActive': sosActive,
-        }),
+        body: jsonEncode(payload),
       ).timeout(const Duration(seconds: 8));
 
       if (response.statusCode == 200 || response.statusCode == 201) {
-        debugPrint('[Tracking] Push position → OK');
+        debugPrint('[Tracking] Push position → OK (uuid=$uuid)');
       } else if (response.statusCode == 404) {
-        debugPrint('[Tracking] Push position → 404 (Lien invalide/expiré)');
+        debugPrint('[Tracking] Push → 404 (lien invalide) — reset UUID');
         await _preferencesService.clearTrackingUuid();
         stopTracking();
       } else {
-        debugPrint('[Tracking] Push position → Erreur ${response.statusCode}');
+        debugPrint(
+          '[Tracking] Push → ${response.statusCode} ${response.body}',
+        );
       }
     } catch (e) {
       debugPrint('[Tracking] Erreur réseau pushPosition : $e');
@@ -172,7 +199,7 @@ class TrackingService {
   }
 
   // --------------------------------------------------
-  // URL publique de tracking
+  // URL publique
   // --------------------------------------------------
 
   Future<String> buildTrackingUrl(String uuid) async {
@@ -180,7 +207,31 @@ class TrackingService {
     if (cachedUrl != null && cachedUrl.isNotEmpty) {
       return cachedUrl;
     }
-    // Fallback in case trackingUrl wasn't saved or using old backend
     return 'https://beacon.yotech.mg/$uuid';
+  }
+
+  static LocationSettings _bestLocationSettings({required Duration timeLimit}) {
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      return AndroidSettings(
+        accuracy: LocationAccuracy.best,
+        distanceFilter: 0,
+        forceLocationManager: false,
+        timeLimit: timeLimit,
+      );
+    }
+    if (defaultTargetPlatform == TargetPlatform.iOS ||
+        defaultTargetPlatform == TargetPlatform.macOS) {
+      return AppleSettings(
+        accuracy: LocationAccuracy.best,
+        activityType: ActivityType.otherNavigation,
+        distanceFilter: 0,
+        pauseLocationUpdatesAutomatically: false,
+        timeLimit: timeLimit,
+      );
+    }
+    return LocationSettings(
+      accuracy: LocationAccuracy.best,
+      timeLimit: timeLimit,
+    );
   }
 }

@@ -1,5 +1,5 @@
 import 'dart:convert';
-import 'dart:math' as math;
+import 'dart:math';
 
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -20,21 +20,45 @@ class UserPreferencesService {
   static const _emergencyContactsKey = 'emergency_contacts';
   static const _simCardsKey = 'sim_cards';
   static const _countdownVibrationKey = 'countdown_vibration';
+  static const _countdownSecondsKey = 'countdown_seconds';
   static const _trackingUuidKey = 'tracking_uuid';
   static const _trackingUrlKey = 'tracking_url';
   static const _deviceIdKey = 'generated_device_id';
   static const _backgroundEnabledKey = 'background_enabled';
   static const _powerButtonSosKey = 'power_button_sos';
 
+  /// Durée minimale et par défaut du compte à rebours SOS (secondes).
+  static const int minCountdownSeconds = 5;
+  static const int defaultCountdownSeconds = 5;
+  static const int maxCountdownSeconds = 30;
+
+  /// Identifiant unique local, persisté une fois pour toutes dans
+  /// SharedPreferences. Utilisé si l'ANDROID_ID natif est indisponible.
   Future<String> getOrGenerateDeviceId() async {
     final preferences = await _prefs;
-    var id = preferences.getString(_deviceIdKey);
-    if (id == null || id.isEmpty) {
-      final rand = math.Random();
-      id = 'device_${DateTime.now().millisecondsSinceEpoch}_${rand.nextInt(100000)}';
-      await preferences.setString(_deviceIdKey, id);
+    final existing = preferences.getString(_deviceIdKey);
+    if (existing != null && existing.isNotEmpty) {
+      return existing;
     }
+
+    final id = _generateUuidV4();
+    await preferences.setString(_deviceIdKey, id);
     return id;
+  }
+
+  /// UUID v4 (RFC 4122) généré localement, sans dépendance externe.
+  static String _generateUuidV4() {
+    final random = Random.secure();
+    final bytes = List<int>.generate(16, (_) => random.nextInt(256));
+    // Version 4
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    // Variant RFC 4122
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+
+    String hex(int byte) => byte.toRadixString(16).padLeft(2, '0');
+    final b = bytes.map(hex).join();
+    return '${b.substring(0, 8)}-${b.substring(8, 12)}-'
+        '${b.substring(12, 16)}-${b.substring(16, 20)}-${b.substring(20)}';
   }
 
   Future<String?> getSelectedSimId() async {
@@ -112,6 +136,25 @@ class UserPreferencesService {
   Future<void> saveCountdownVibrationEnabled(bool enabled) async {
     final preferences = await _prefs;
     await preferences.setBool(_countdownVibrationKey, enabled);
+  }
+
+  /// Durée du compte à rebours SOS (secondes), bornée entre
+  /// [minCountdownSeconds] et [maxCountdownSeconds].
+  Future<int> getCountdownSeconds() async {
+    final preferences = await _prefs;
+    final value = preferences.getInt(_countdownSecondsKey);
+    return _clampCountdown(value ?? defaultCountdownSeconds);
+  }
+
+  Future<void> saveCountdownSeconds(int seconds) async {
+    final preferences = await _prefs;
+    await preferences.setInt(_countdownSecondsKey, _clampCountdown(seconds));
+  }
+
+  static int _clampCountdown(int seconds) {
+    if (seconds < minCountdownSeconds) return minCountdownSeconds;
+    if (seconds > maxCountdownSeconds) return maxCountdownSeconds;
+    return seconds;
   }
 
   Future<String?> getTrackingUuid() async {
