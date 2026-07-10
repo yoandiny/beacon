@@ -1,82 +1,99 @@
 import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
 import 'sos_service.dart';
+import 'tracking_service.dart';
 import 'user_preferences_service.dart';
 
 const _powerButtonChannel = EventChannel('power_button_plugin/events');
 const _sosNotifId = 9001;
 const _sosChannelId = 'beacon_sos_alert';
 
+const _beaconNotifIcon = NotificationIcon(
+  metaDataName: 'com.example.beacon.NOTIFICATION_ICON',
+  backgroundColor: Color(0xFFF41424),
+);
+
+const _cancelSosButton = NotificationButton(
+  id: 'cancel_sos',
+  text: 'ANNULER',
+  textColor: Color(0xFFF41424),
+);
+
+const _notifSmallIcon = 'ic_stat_beacon';
+const _notifLargeIcon = DrawableResourceAndroidBitmap('ic_notification_logo');
+
 final FlutterLocalNotificationsPlugin _localNotif =
     FlutterLocalNotificationsPlugin();
 
-/// Callback exécuté dans l'isolat background quand l'utilisateur appuie
-/// sur une action de notification (ex: bouton ANNULER du SOS).
-@pragma('vm:entry-point')
-void _onNotificationAction(NotificationResponse response) {
-  if (response.actionId == 'cancel_sos') {
-    debugPrint('[BeaconBg] Notification action: annulation SOS');
-    // Annuler via les mécanismes du TaskHandler n'est pas possible ici (isolat différent).
-    // On utilise FlutterForegroundTask.sendDataToTask pour déclencher l'annulation.
-    FlutterForegroundTask.sendDataToTask('cancel_sos');
-    _localNotif.cancel(_sosNotifId);
-  }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Point d'entrée du TaskHandler (doit être au niveau top-level).
-// ─────────────────────────────────────────────────────────────────────────────
 @pragma('vm:entry-point')
 void startBeaconTask() {
   FlutterForegroundTask.setTaskHandler(BeaconTaskHandler());
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Handler exécuté dans l'isolate du service en arrière-plan.
-// ─────────────────────────────────────────────────────────────────────────────
+/// Handler exécuté dans l'isolate du service en arrière-plan.
 class BeaconTaskHandler extends TaskHandler {
   StreamSubscription<dynamic>? _powerButtonSub;
   Timer? _sosTimer;
   int _countdown = 0;
+  int _countdownTotal = UserPreferencesService.defaultCountdownSeconds;
+  bool _sosInProgress = false;
 
   @override
   Future<void> onStart(DateTime timestamp, TaskStarter starter) async {
     debugPrint('[BeaconBg] Service démarré (${starter.name})');
 
-    // Initialiser flutter_local_notifications dans l'isolat background.
     await _localNotif.initialize(
       const InitializationSettings(
-        android: AndroidInitializationSettings('@mipmap/ic_launcher'),
+        android: AndroidInitializationSettings('@drawable/ic_stat_beacon'),
       ),
-      onDidReceiveNotificationResponse: _onNotificationAction,
-      onDidReceiveBackgroundNotificationResponse: _onNotificationAction,
     );
 
-    // S'abonner aux événements des boutons Volume via le plugin.
-    final prefs = UserPreferencesService();
-    final enabled = await prefs.getPowerButtonSosEnabled();
-    if (enabled) {
-      _powerButtonSub =
-          _powerButtonChannel.receiveBroadcastStream().listen((event) {
-        if (event == 'sos_trigger') {
-          debugPrint('[BeaconBg] SOS déclenché via boutons Volume !');
-          _startSosCountdown();
+    debugPrint('[BeaconBg] Abonnement canal Volume…');
+    _powerButtonSub = _powerButtonChannel.receiveBroadcastStream().listen(
+      (event) async {
+        debugPrint('[BeaconBg] Event volume reçu : $event');
+        if (event != 'sos_trigger') return;
+
+        final enabled =
+            await UserPreferencesService().getPowerButtonSosEnabled();
+        if (!enabled) {
+          debugPrint('[BeaconBg] SOS Volume désactivé — event ignoré');
+          return;
         }
-      });
+
+        debugPrint('[BeaconBg] SOS déclenché via Volume Haut + Volume Bas');
+        await _startSosCountdown();
+      },
+      onError: (Object e, StackTrace st) {
+        debugPrint('[BeaconBg] Erreur canal Volume : $e\n$st');
+      },
+    );
+  }
+
+  void _sendToMain(Map<String, dynamic> data) {
+    try {
+      FlutterForegroundTask.sendDataToMain(data);
+    } catch (e) {
+      debugPrint('[BeaconBg] sendDataToMain échoué : $e');
     }
   }
 
-  /// Lance un compte à rebours de 5 secondes avant d'envoyer le SOS.
-  void _startSosCountdown() {
-    // Ne pas relancer si un timer est déjà en cours
-    if (_sosTimer != null && _sosTimer!.isActive) return;
+  /// Lance un compte à rebours synchronisé avec l'UI + notif ANNULER.
+  Future<void> _startSosCountdown() async {
+    if (_sosInProgress || (_sosTimer != null && _sosTimer!.isActive)) {
+      debugPrint('[BeaconBg] SOS déjà en cours — ignoré');
+      return;
+    }
 
-    _countdown = 5;
-    _showSosHeadsUpNotification();
+    _countdownTotal = await UserPreferencesService().getCountdownSeconds();
+    _sosInProgress = true;
+    _countdown = _countdownTotal;
+    _publishCountdown();
 
     _sosTimer = Timer.periodic(const Duration(seconds: 1), (timer) async {
       _countdown--;
@@ -84,24 +101,34 @@ class BeaconTaskHandler extends TaskHandler {
       if (_countdown <= 0) {
         timer.cancel();
         _sosTimer = null;
-        debugPrint('[BeaconBg] Compte à rebours terminé — envoi du SOS.');
-        // Masquer la notif SOS et envoyer le SMS
-        await _localNotif.cancel(_sosNotifId);
-        await SosService().sendSosSms();
-        // Restaurer la notification du service
-        FlutterForegroundTask.updateService(
-          notificationTitle: 'Beacon actif',
-          notificationText: 'Surveillance active',
-          notificationButtons: [],
-        );
+        await _dispatchSos();
       } else {
-        _showSosHeadsUpNotification();
+        _publishCountdown();
       }
     });
   }
 
-  /// Affiche (ou met à jour) la notification heads-up haute priorité.
-  void _showSosHeadsUpNotification() {
+  void _publishCountdown() {
+    _sendToMain({
+      'type': 'sos_countdown',
+      'seconds': _countdown,
+      'total': _countdownTotal,
+    });
+    _updateServiceSosNotification();
+    _showHeadsUpNotification();
+  }
+
+  void _updateServiceSosNotification() {
+    FlutterForegroundTask.updateService(
+      notificationTitle: '🚨 SOS en cours…',
+      notificationText:
+          'Envoi dans $_countdown s. Appuyez sur ANNULER pour interrompre.',
+      notificationIcon: _beaconNotifIcon,
+      notificationButtons: const [_cancelSosButton],
+    );
+  }
+
+  void _showHeadsUpNotification() {
     final androidDetails = AndroidNotificationDetails(
       _sosChannelId,
       'Alertes SOS',
@@ -112,54 +139,128 @@ class BeaconTaskHandler extends TaskHandler {
       ongoing: true,
       autoCancel: false,
       color: const Color(0xFFF41424),
-      icon: '@mipmap/ic_launcher',
+      icon: _notifSmallIcon,
+      largeIcon: _notifLargeIcon,
       ticker: '🚨 SOS en cours',
-      actions: [
-        const AndroidNotificationAction(
-          'cancel_sos',
-          'ANNULER',
-          cancelNotification: true,
-          showsUserInterface: false,
-        ),
-      ],
+      // Pas d'action ici : l'ANNULER fiable est sur la notif du foreground service.
+      category: AndroidNotificationCategory.alarm,
     );
 
     _localNotif.show(
       _sosNotifId,
       '🚨 SOS en cours…',
-      'Envoi dans $_countdown seconde${_countdown > 1 ? 's' : ''}. Appuyez sur ANNULER pour interrompre.',
+      'Envoi dans $_countdown seconde${_countdown > 1 ? 's' : ''}. '
+          'Utilisez ANNULER sur la notification Beacon.',
       NotificationDetails(android: androidDetails),
     );
   }
 
-  /// Appelé lorsque l'utilisateur appuie sur un bouton de la notification.
+  Future<void> _dispatchSos() async {
+    debugPrint('[BeaconBg] Compte à rebours terminé — envoi du SOS.');
+    await _localNotif.cancel(_sosNotifId);
+    _sendToMain({'type': 'sos_sending'});
+
+    FlutterForegroundTask.updateService(
+      notificationTitle: 'Beacon — envoi SOS…',
+      notificationText: 'Envoi de l\'alerte en cours.',
+      notificationIcon: _beaconNotifIcon,
+      notificationButtons: const [],
+    );
+
+    final result = await SosService().sendSosSms();
+    debugPrint('[BeaconBg] Résultat SOS : ${result.success} — ${result.message}');
+
+    if (result.success && result.isTrackingActive) {
+      TrackingService().startTracking();
+    }
+
+    _sosInProgress = false;
+    _sendToMain({
+      'type': 'sos_result',
+      'success': result.success,
+      'message': result.message,
+      'tracking': result.isTrackingActive,
+    });
+
+    await _showSosResultNotification(
+      success: result.success,
+      message: result.message,
+    );
+
+    FlutterForegroundTask.updateService(
+      notificationTitle: 'Beacon actif',
+      notificationText: result.success
+          ? 'SOS envoyé — surveillance active'
+          : 'Échec SOS — surveillance active',
+      notificationIcon: _beaconNotifIcon,
+      notificationButtons: const [],
+    );
+  }
+
+  void _cancelSos() {
+    if (!_sosInProgress && (_sosTimer == null || !_sosTimer!.isActive)) {
+      return;
+    }
+
+    debugPrint('[BeaconBg] SOS annulé');
+    _sosTimer?.cancel();
+    _sosTimer = null;
+    _countdown = 0;
+    _sosInProgress = false;
+    _localNotif.cancel(_sosNotifId);
+
+    FlutterForegroundTask.updateService(
+      notificationTitle: 'Beacon actif',
+      notificationText: 'Surveillance active — SOS annulé.',
+      notificationIcon: _beaconNotifIcon,
+      notificationButtons: const [],
+    );
+
+    _sendToMain({'type': 'sos_cancelled'});
+  }
+
+  Future<void> _showSosResultNotification({
+    required bool success,
+    required String message,
+  }) async {
+    final androidDetails = AndroidNotificationDetails(
+      _sosChannelId,
+      'Alertes SOS',
+      channelDescription: 'Notifications urgentes pour le déclenchement SOS.',
+      importance: Importance.high,
+      priority: Priority.high,
+      autoCancel: true,
+      color: success ? const Color(0xFF14B86A) : const Color(0xFFF41424),
+      icon: _notifSmallIcon,
+      largeIcon: _notifLargeIcon,
+    );
+    await _localNotif.show(
+      _sosNotifId + 1,
+      success ? 'SOS envoyé' : 'Échec de l\'envoi SOS',
+      message,
+      NotificationDetails(android: androidDetails),
+    );
+  }
+
   @override
   void onNotificationButtonPressed(String id) {
+    debugPrint('[BeaconBg] onNotificationButtonPressed: $id');
     if (id == 'cancel_sos') {
-      debugPrint('[BeaconBg] SOS annulé par l\'utilisateur.');
-      _sosTimer?.cancel();
-      _sosTimer = null;
-      _countdown = 0;
-      _localNotif.cancel(_sosNotifId);
-      FlutterForegroundTask.updateService(
-        notificationTitle: 'Beacon actif',
-        notificationText: 'Surveillance active — SOS annulé.',
-        notificationButtons: [],
-      );
+      _cancelSos();
     }
   }
 
-  /// Appelé périodiquement (intervalle configuré dans BackgroundService.init).
   @override
   void onRepeatEvent(DateTime timestamp) {
-    // Ne pas écraser la notification si un SOS est en cours
-    if (_sosTimer != null && _sosTimer!.isActive) return;
+    if (_sosInProgress) return;
 
     final hm =
         '${timestamp.hour.toString().padLeft(2, '0')}:${timestamp.minute.toString().padLeft(2, '0')}';
     FlutterForegroundTask.updateService(
       notificationTitle: 'Beacon actif',
       notificationText: 'Surveillance active · $hm',
+      notificationIcon: _beaconNotifIcon,
+      notificationButtons: const [],
     );
   }
 
@@ -174,31 +275,18 @@ class BeaconTaskHandler extends TaskHandler {
   @override
   void onReceiveData(Object data) {
     debugPrint('[BeaconBg] Données reçues : $data');
-    // Annulation SOS déclenchée depuis le bouton de la notification locale.
     if (data == 'cancel_sos') {
-      debugPrint('[BeaconBg] SOS annulé depuis la notification heads-up.');
-      _sosTimer?.cancel();
-      _sosTimer = null;
-      _countdown = 0;
-      _localNotif.cancel(_sosNotifId);
-      FlutterForegroundTask.updateService(
-        notificationTitle: 'Beacon actif',
-        notificationText: 'Surveillance active — SOS annulé.',
-        notificationButtons: [],
-      );
+      _cancelSos();
     }
   }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Classe utilitaire (main isolate) pour gérer le service de premier plan.
-// ─────────────────────────────────────────────────────────────────────────────
+/// Utilitaire (main isolate) pour gérer le service de premier plan.
 class BackgroundService {
   BackgroundService._();
 
   static bool _initialized = false;
 
-  /// Initialise les options du service. À appeler une fois au démarrage de l'app.
   static void init() {
     if (_initialized) return;
     _initialized = true;
@@ -217,7 +305,7 @@ class BackgroundService {
         playSound: false,
       ),
       foregroundTaskOptions: ForegroundTaskOptions(
-        eventAction: ForegroundTaskEventAction.repeat(60000), // ping toutes les 60s
+        eventAction: ForegroundTaskEventAction.repeat(60000),
         autoRunOnBoot: true,
         autoRunOnMyPackageReplaced: true,
         allowWakeLock: true,
@@ -226,44 +314,54 @@ class BackgroundService {
     );
   }
 
-  /// Démarre le foreground service.
   static Future<bool> start() async {
     init();
 
-    // Demander la permission de notification (nécessaire pour Android 13+)
     final NotificationPermission notificationPermissionStatus =
         await FlutterForegroundTask.checkNotificationPermission();
     if (notificationPermissionStatus != NotificationPermission.granted) {
       await FlutterForegroundTask.requestNotificationPermission();
+      final after = await FlutterForegroundTask.checkNotificationPermission();
+      if (after != NotificationPermission.granted) {
+        debugPrint('[BackgroundService] Permission notification refusée');
+        return false;
+      }
     }
 
-    // Retiré : la demande d'optimisation batterie ouvre une activité système,
-    // ce qui met l'application Flutter en arrière-plan. Sur Android 12+, 
-    // démarrer un Foreground Service alors que l'app vient de passer en 
-    // arrière-plan est interdit et provoque un ServiceTimeoutException.
+    try {
+      ServiceRequestResult result;
+      if (await FlutterForegroundTask.isRunningService) {
+        result = await FlutterForegroundTask.restartService();
+        if (result is ServiceRequestSuccess) {
+          await FlutterForegroundTask.updateService(
+            notificationTitle: 'Beacon actif',
+            notificationText: 'Surveillance de votre sécurité en cours.',
+            notificationIcon: _beaconNotifIcon,
+          );
+        }
+      } else {
+        result = await FlutterForegroundTask.startService(
+          serviceId: 1001,
+          notificationTitle: 'Beacon actif',
+          notificationText: 'Surveillance de votre sécurité en cours.',
+          notificationIcon: _beaconNotifIcon,
+          callback: startBeaconTask,
+        );
+      }
 
-    ServiceRequestResult result;
-    if (await FlutterForegroundTask.isRunningService) {
-      result = await FlutterForegroundTask.restartService();
-    } else {
-      result = await FlutterForegroundTask.startService(
-        serviceId: 1001,
-        notificationTitle: 'Beacon actif',
-        notificationText: 'Surveillance de votre sécurité en cours.',
-        callback: startBeaconTask,
-      );
+      final ok = result is ServiceRequestSuccess;
+      if (result is ServiceRequestFailure) {
+        debugPrint('[BackgroundService] Démarrage : Échec (${result.error})');
+      } else {
+        debugPrint('[BackgroundService] Démarrage : OK');
+      }
+      return ok;
+    } catch (e, st) {
+      debugPrint('[BackgroundService] Démarrage : exception $e\n$st');
+      return false;
     }
-
-    final ok = result is ServiceRequestSuccess;
-    if (result is ServiceRequestFailure) {
-      debugPrint('[BackgroundService] Démarrage : Échec (${result.error})');
-    } else {
-      debugPrint('[BackgroundService] Démarrage : OK');
-    }
-    return ok;
   }
 
-  /// Arrête le foreground service.
   static Future<bool> stop() async {
     final result = await FlutterForegroundTask.stopService();
     final ok = result is ServiceRequestSuccess;
@@ -272,4 +370,30 @@ class BackgroundService {
   }
 
   static Future<bool> get isRunning => FlutterForegroundTask.isRunningService;
+
+  static Future<bool> get isBatteryUnrestricted =>
+      FlutterForegroundTask.isIgnoringBatteryOptimizations;
+
+  static Future<void> openBatteryOptimizationSettings() async {
+    try {
+      await FlutterForegroundTask.requestIgnoreBatteryOptimization();
+    } catch (e) {
+      debugPrint('[BackgroundService] requestIgnoreBatteryOptimization : $e');
+    }
+
+    if (!await FlutterForegroundTask.isIgnoringBatteryOptimizations) {
+      try {
+        await FlutterForegroundTask.openIgnoreBatteryOptimizationSettings();
+      } catch (e) {
+        debugPrint(
+          '[BackgroundService] openIgnoreBatteryOptimizationSettings : $e',
+        );
+      }
+    }
+  }
+
+  /// Demande l'annulation du SOS en cours dans l'isolat background.
+  static void cancelSosFromUi() {
+    FlutterForegroundTask.sendDataToTask('cancel_sos');
+  }
 }
