@@ -24,6 +24,7 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
   bool _vibrationEnabled = true;
   bool _backgroundEnabled = false;
   bool _powerButtonSosEnabled = false;
+  int _countdownSeconds = UserPreferencesService.defaultCountdownSeconds;
   SosDeliveryMode _deliveryMode = SosDeliveryMode.smsGps;
 
   // Permissions status
@@ -59,12 +60,14 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
     final deliveryMode = await _preferencesService.getSosDeliveryMode();
     final backgroundEnabled = await _preferencesService.getBackgroundEnabled();
     final powerButtonSosEnabled = await _preferencesService.getPowerButtonSosEnabled();
+    final countdownSeconds = await _preferencesService.getCountdownSeconds();
     if (!mounted) return;
     setState(() {
       _fallbackEnabled = fallbackEnabled;
       _vibrationEnabled = vibrationEnabled;
       _backgroundEnabled = backgroundEnabled;
       _powerButtonSosEnabled = powerButtonSosEnabled;
+      _countdownSeconds = countdownSeconds;
       _deliveryMode = deliveryMode == SosDeliveryMode.liveTracking.name
           ? SosDeliveryMode.liveTracking
           : SosDeliveryMode.smsGps;
@@ -83,14 +86,50 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
   }
 
   Future<void> _requestPermission(ph.Permission permission) async {
-    final status = await permission.status;
-    if (status.isPermanentlyDenied) {
-      // Ouvrir les paramètres système
-      await ph.openAppSettings();
-    } else {
-      await permission.request();
-    }
+    final granted = await _permissionService.requestPermission(permission);
     await _refreshPermissions();
+    if (!granted && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Permission non accordée. Activez-la dans les paramètres de l\'application.',
+          ),
+        ),
+      );
+    }
+  }
+
+  Future<void> _requestMissingPermissions() async {
+    final before = _permissions;
+    final hasPermaDenied = (before?.sms.isPermanentlyDenied ?? false) ||
+        (before?.location.isPermanentlyDenied ?? false) ||
+        (before?.phone.isPermanentlyDenied ?? false);
+
+    // Si déjà refusée définitivement, ouvrir directement les réglages système.
+    if (hasPermaDenied) {
+      final opened = await _permissionService.openSettings();
+      await _refreshPermissions();
+      if (!opened && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Impossible d\'ouvrir les paramètres système.'),
+          ),
+        );
+      }
+      return;
+    }
+
+    final status = await _permissionService.requestMissingPermissions();
+    await _refreshPermissions();
+    if (!status.allGranted && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Certaines permissions manquent encore. Vérifiez les réglages système.',
+          ),
+        ),
+      );
+    }
   }
 
   Future<void> _setFallback(bool value) async {
@@ -101,6 +140,15 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
   Future<void> _setVibration(bool value) async {
     setState(() => _vibrationEnabled = value);
     await _preferencesService.saveCountdownVibrationEnabled(value);
+  }
+
+  Future<void> _setCountdownSeconds(int value) async {
+    final clamped = value.clamp(
+      UserPreferencesService.minCountdownSeconds,
+      UserPreferencesService.maxCountdownSeconds,
+    );
+    setState(() => _countdownSeconds = clamped);
+    await _preferencesService.saveCountdownSeconds(clamped);
   }
 
   Future<void> _setDeliveryMode(SosDeliveryMode mode) async {
@@ -131,8 +179,85 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
   }
 
   Future<void> _setPowerButtonSos(bool value) async {
-    setState(() => _powerButtonSosEnabled = value);
-    await _preferencesService.savePowerButtonSosEnabled(value);
+    if (!value) {
+      setState(() => _powerButtonSosEnabled = false);
+      await _preferencesService.savePowerButtonSosEnabled(false);
+      if (_backgroundEnabled) {
+        await BackgroundService.start();
+      }
+      return;
+    }
+
+    // Pour le SOS hors app, proposer immédiatement de lever les
+    // restrictions batterie (sinon Android/MIUI tue le service).
+    await _promptBatteryUnrestrictedIfNeeded();
+
+    setState(() => _powerButtonSosEnabled = true);
+    await _preferencesService.savePowerButtonSosEnabled(true);
+    if (_backgroundEnabled) {
+      await BackgroundService.start();
+    }
+  }
+
+  /// Dialogue + ouverture des paramètres d'optimisation batterie.
+  Future<void> _promptBatteryUnrestrictedIfNeeded() async {
+    final alreadyOk = await BackgroundService.isBatteryUnrestricted;
+    if (alreadyOk || !mounted) return;
+
+    final openSettings = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Restrictions batterie'),
+        content: const Text(
+          'Pour que le SOS Volume fonctionne lorsque Beacon est fermé, '
+          'l\'application doit être exclue des restrictions d\'économie de batterie.\n\n'
+          'Raccourci : Volume Haut puis Volume Bas (ou l\'inverse) en moins de 1,5 s.\n\n'
+          'Dans les paramètres, choisissez « Aucune restriction » '
+          '(ou « Sans restriction » / « Autoriser ») pour Beacon.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Plus tard'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: const Color(0xFFF41424),
+            ),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Ouvrir les paramètres'),
+          ),
+        ],
+      ),
+    );
+
+    if (openSettings == true) {
+      await BackgroundService.openBatteryOptimizationSettings();
+      if (!mounted) return;
+      final ok = await BackgroundService.isBatteryUnrestricted;
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            ok
+                ? 'Restrictions batterie désactivées pour Beacon.'
+                : 'Vérifiez que Beacon est bien en « Aucune restriction » dans les paramètres batterie.',
+          ),
+          backgroundColor:
+              ok ? const Color(0xFF14B86A) : const Color(0xFFE67E22),
+        ),
+      );
+    } else if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Sans désactiver les restrictions batterie, le SOS hors application peut ne pas fonctionner.',
+          ),
+          backgroundColor: Color(0xFFE67E22),
+        ),
+      );
+    }
   }
 
   @override
@@ -169,7 +294,7 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                   contentPadding: EdgeInsets.zero,
                   title: const Text('Autoriser le fallback automatique'),
                   subtitle: const Text(
-                    'Si internet est indisponible, Beacon bascule automatiquement vers le SMS GPS.',
+                    'Tente d\'abord le suivi en ligne ; si l\'API est indisponible, envoie un SMS avec la position GPS.',
                   ),
                 ),
                 const Divider(),
@@ -181,6 +306,61 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                   subtitle: const Text(
                     'Fait vibrer le téléphone à chaque seconde pour confirmer que l\'alerte est imminente.',
                   ),
+                ),
+                const Divider(),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Durée du compte à rebours'),
+                  subtitle: Text(
+                    'Délai avant l\'envoi du SOS : $_countdownSeconds seconde${_countdownSeconds > 1 ? 's' : ''} '
+                    '(minimum ${UserPreferencesService.minCountdownSeconds} s).',
+                  ),
+                ),
+                Row(
+                  children: [
+                    IconButton(
+                      onPressed: _countdownSeconds >
+                              UserPreferencesService.minCountdownSeconds
+                          ? () => _setCountdownSeconds(_countdownSeconds - 1)
+                          : null,
+                      icon: const Icon(Icons.remove_circle_outline),
+                      color: const Color(0xFFF41424),
+                    ),
+                    Expanded(
+                      child: Slider(
+                        value: _countdownSeconds.toDouble(),
+                        min: UserPreferencesService.minCountdownSeconds
+                            .toDouble(),
+                        max: UserPreferencesService.maxCountdownSeconds
+                            .toDouble(),
+                        divisions: UserPreferencesService.maxCountdownSeconds -
+                            UserPreferencesService.minCountdownSeconds,
+                        label: '$_countdownSeconds s',
+                        activeColor: const Color(0xFFF41424),
+                        onChanged: (value) =>
+                            _setCountdownSeconds(value.round()),
+                      ),
+                    ),
+                    IconButton(
+                      onPressed: _countdownSeconds <
+                              UserPreferencesService.maxCountdownSeconds
+                          ? () => _setCountdownSeconds(_countdownSeconds + 1)
+                          : null,
+                      icon: const Icon(Icons.add_circle_outline),
+                      color: const Color(0xFFF41424),
+                    ),
+                    SizedBox(
+                      width: 40,
+                      child: Text(
+                        '${_countdownSeconds}s',
+                        textAlign: TextAlign.end,
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w800,
+                          color: Color(0xFF10123D),
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ],
             ),
@@ -262,7 +442,9 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                     ),
                     title: const Text('SOS via boutons Volume (Haut + Bas)'),
                     subtitle: const Text(
-                      'Appuyez simultanément sur Volume Haut et Volume Bas pour déclencher une alerte SOS silencieuse.',
+                      'Appuyez rapidement sur Volume Haut puis Volume Bas '
+                      '(ou l\'inverse) en moins de 1,5 s. '
+                      'Nécessite de désactiver les restrictions batterie.',
                     ),
                   ),
                 ],
@@ -332,9 +514,10 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
           // Ligne Localisation
           _PermissionRow(
             icon: Icons.location_on_outlined,
-            label: 'Localisation GPS',
+            label: 'Localisation GPS précise',
             status: perms?.location,
-            onRequest: () => _requestPermission(ph.Permission.location),
+            onRequest: () =>
+                _requestPermission(PermissionService.locationPermission),
           ),
           const SizedBox(height: 10),
           // Ligne Téléphone
@@ -349,17 +532,7 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
             SizedBox(
               width: double.infinity,
               child: FilledButton.icon(
-                onPressed: () async {
-                  final hasPermaDenied = (perms?.sms.isPermanentlyDenied ?? false) ||
-                      (perms?.location.isPermanentlyDenied ?? false) ||
-                      (perms?.phone.isPermanentlyDenied ?? false);
-                  if (hasPermaDenied) {
-                    await ph.openAppSettings();
-                  } else {
-                    await _permissionService.requestMissingPermissions();
-                  }
-                  await _refreshPermissions();
-                },
+                onPressed: _requestMissingPermissions,
                 icon: const Icon(Icons.settings_outlined),
                 label: const Text('Accorder les permissions manquantes'),
                 style: FilledButton.styleFrom(

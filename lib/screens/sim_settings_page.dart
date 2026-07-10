@@ -69,18 +69,46 @@ class _SimSettingsPageState extends State<SimSettingsPage> {
     setState(() => _detecting = true);
 
     try {
-      if (await Permission.phone.isDenied) {
-        await Permission.phone.request();
+      if (await Permission.phone.isDenied ||
+          await Permission.phone.isRestricted) {
+        final status = await Permission.phone.request();
+        if (!status.isGranted && !status.isLimited) {
+          if (!mounted) return;
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text(
+                'Permission téléphone requise pour détecter les SIM.',
+              ),
+              backgroundColor: Color(0xFFE67E22),
+            ),
+          );
+          setState(() => _detecting = false);
+          return;
+        }
       }
 
-      // another_telephony 0.4.1 ne fournit pas getSubscriptionList().
-      // On passe par un MethodChannel Android natif pour interroger SubscriptionManager.
+      if (await Permission.phone.isPermanentlyDenied) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Permission téléphone refusée. Activez-la dans les paramètres.',
+            ),
+            backgroundColor: Color(0xFFE67E22),
+          ),
+        );
+        await openAppSettings();
+        setState(() => _detecting = false);
+        return;
+      }
+
+      // Canal natif (plugin) → SubscriptionManager Android.
       final channel = const MethodChannel('beacon/sim_info');
       List<dynamic>? rawSubs;
       try {
         rawSubs = await channel.invokeListMethod<dynamic>('getSubscriptions');
-      } catch (_) {
-        // Le channel natif n'est pas encore implémenté → on informe l'utilisateur.
+      } catch (e) {
+        debugPrint('[SIM] Erreur getSubscriptions : $e');
         rawSubs = null;
       }
 

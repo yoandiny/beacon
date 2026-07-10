@@ -3,16 +3,16 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 
 import '../models/sim_card.dart';
+import '../services/background_service.dart';
 import '../services/sos_service.dart';
 import '../services/tracking_service.dart';
 import '../services/user_preferences_service.dart';
 import 'emergency_directory_page.dart';
 import 'settings_page.dart';
 import 'sim_settings_page.dart';
-
-const _powerButtonChannel = EventChannel('power_button_plugin/events');
 
 // ---------------------------------------------------------------------------
 // Enum décrivant les trois états possibles du bouton SOS.
@@ -42,27 +42,23 @@ class _BeaconHomePageState extends State<BeaconHomePage>
 
   // État SOS
   _SosState _sosState = _SosState.idle;
-  int _countdownSeconds = 5;
+  int _countdownSeconds = UserPreferencesService.defaultCountdownSeconds;
+  int _countdownTotal = UserPreferencesService.defaultCountdownSeconds;
   Timer? _countdownTimer;
   bool _vibrationEnabled = true;
+
+  /// True si le compte à rebours / envoi est piloté par le service background
+  /// (raccourci Volume) — l'UI se contente de refléter l'état.
+  bool _externalSos = false;
 
   // Animations
   late final AnimationController _pulseController;
   late final Animation<double> _pulseAnimation;
-  StreamSubscription<dynamic>? _powerButtonSub;
-
-  static const _countdownTotal = 5;
-
-
 
   @override
   void initState() {
     super.initState();
 
-    // Étape 1 : assigner les champs `late final` de façon INCONDITIONNELLE et
-    // SÉPARÉE, sans cascade. Si repeat() lançait une exception dans le même
-    // statement (cascade ..), la late final ne serait jamais assignée et
-    // build() planterait avec LateInitializationError.
     _pulseController = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 900),
@@ -72,48 +68,116 @@ class _BeaconHomePageState extends State<BeaconHomePage>
       CurvedAnimation(parent: _pulseController, curve: Curves.easeInOut),
     );
 
-    // Étape 2 : démarrer la boucle après le premier frame pour éviter tout
-    // problème de timing pendant initState.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _pulseController.repeat(reverse: true);
+      _restoreBackgroundServiceIfNeeded();
     });
 
     _loadSelectedSim();
-    _subscribePowerButton();
+    FlutterForegroundTask.addTaskDataCallback(_onBackgroundSosEvent);
+  }
+
+  Future<void> _restoreBackgroundServiceIfNeeded() async {
+    final enabled = await _preferencesService.getBackgroundEnabled();
+    if (!enabled) return;
+    final running = await BackgroundService.isRunning;
+    if (!running) {
+      await BackgroundService.start();
+    }
   }
 
   @override
   void dispose() {
+    FlutterForegroundTask.removeTaskDataCallback(_onBackgroundSosEvent);
     _countdownTimer?.cancel();
-    _powerButtonSub?.cancel();
     _trackingService.stopTracking();
     _pulseController.dispose();
     super.dispose();
   }
 
-  /// Abonne l'écran au canal natif de détection du bouton Power.
-  Future<void> _subscribePowerButton() async {
-    final powerButtonSosEnabled =
-        await _preferencesService.getPowerButtonSosEnabled();
-    if (!powerButtonSosEnabled || !mounted) return;
+  /// Synchronise l'UI avec le SOS déclenché hors app (Volume → background).
+  void _onBackgroundSosEvent(Object data) {
+    final map = _asStringMap(data);
+    if (map == null || !mounted) return;
 
-    _powerButtonSub = _powerButtonChannel
-        .receiveBroadcastStream()
-        .listen((event) {
-      if (event == 'sos_trigger' && _sosState == _SosState.idle && mounted) {
-        debugPrint('[Power] Trigger SOS via bouton Power');
-        _startSosCountdown();
-      }
-    });
+    final type = map['type'] as String?;
+    switch (type) {
+      case 'sos_countdown':
+        final seconds = (map['seconds'] as num?)?.toInt() ?? _countdownTotal;
+        final total = (map['total'] as num?)?.toInt() ?? _countdownTotal;
+        _countdownTimer?.cancel();
+        _countdownTimer = null;
+        _externalSos = true;
+        setState(() {
+          _sosState = _SosState.countdown;
+          _countdownTotal = total;
+          _countdownSeconds = seconds;
+          _isSending = false;
+        });
+        if (_vibrationEnabled) {
+          HapticFeedback.heavyImpact();
+        }
+        break;
+
+      case 'sos_sending':
+        _countdownTimer?.cancel();
+        _countdownTimer = null;
+        _externalSos = true;
+        setState(() {
+          _sosState = _SosState.active;
+          _isSending = true;
+        });
+        break;
+
+      case 'sos_cancelled':
+        _countdownTimer?.cancel();
+        _countdownTimer = null;
+        _externalSos = false;
+        setState(() {
+          _sosState = _SosState.idle;
+          _countdownSeconds = _countdownTotal;
+          _isSending = false;
+        });
+        break;
+
+      case 'sos_result':
+        final success = map['success'] == true;
+        final message = (map['message'] as String?) ??
+            (success ? 'SOS envoyé.' : 'Échec de l\'envoi SOS.');
+        _externalSos = false;
+        setState(() {
+          _isSending = false;
+          _sosState = success ? _SosState.active : _SosState.idle;
+          if (!success) {
+            _countdownSeconds = _countdownTotal;
+          }
+        });
+        _showResultSnackbar(success: success, message: message);
+        break;
+    }
+  }
+
+  Map<String, dynamic>? _asStringMap(Object data) {
+    if (data is Map<String, dynamic>) return data;
+    if (data is Map) {
+      return data.map((key, value) => MapEntry(key.toString(), value));
+    }
+    return null;
   }
 
   Future<void> _loadSelectedSim() async {
     final selectedSim = await _preferencesService.getSelectedSimCard();
-    final vibrationEnabled = await _preferencesService.getCountdownVibrationEnabled();
+    final vibrationEnabled =
+        await _preferencesService.getCountdownVibrationEnabled();
+    final countdownTotal = await _preferencesService.getCountdownSeconds();
     if (!mounted) return;
     setState(() {
       _selectedSim = selectedSim;
       _vibrationEnabled = vibrationEnabled;
+      _countdownTotal = countdownTotal;
+      if (_sosState == _SosState.idle) {
+        _countdownSeconds = countdownTotal;
+      }
     });
   }
 
@@ -123,6 +187,10 @@ class _BeaconHomePageState extends State<BeaconHomePage>
 
   /// Démarre le décompte de 5 secondes. Si non annulé, déclenche l'envoi.
   void _startSosCountdown() {
+    // Si un SOS Volume est déjà en cours, ne pas en lancer un second.
+    if (_externalSos && _sosState == _SosState.countdown) return;
+
+    _externalSos = false;
     _countdownTimer?.cancel();
     setState(() {
       _sosState = _SosState.countdown;
@@ -154,9 +222,18 @@ class _BeaconHomePageState extends State<BeaconHomePage>
   /// Annule le décompte et revient à l'état idle.
   void _cancelSos() {
     _countdownTimer?.cancel();
+    _countdownTimer = null;
+
+    // Si le SOS vient du raccourci Volume, annuler aussi côté service.
+    if (_externalSos) {
+      BackgroundService.cancelSosFromUi();
+      _externalSos = false;
+    }
+
     setState(() {
       _sosState = _SosState.idle;
       _countdownSeconds = _countdownTotal;
+      _isSending = false;
     });
   }
 
@@ -166,7 +243,7 @@ class _BeaconHomePageState extends State<BeaconHomePage>
     setState(() => _sosState = _SosState.idle);
   }
 
-  /// Lance l'envoi SMS réel.
+  /// Lance l'envoi SMS réel (SOS déclenché depuis le bouton in-app).
   Future<void> _dispatchSos() async {
     if (!mounted) return;
     setState(() {
@@ -181,13 +258,9 @@ class _BeaconHomePageState extends State<BeaconHomePage>
     _showResultSnackbar(success: result.success, message: result.message);
 
     if (!result.success) {
-      // En cas d'échec, revenir à l'état idle.
       setState(() => _sosState = _SosState.idle);
-    } else {
-      // SOS envoyé avec succès : démarrer le push GPS en arrière-plan si actif.
-      if (result.isTrackingActive) {
-        _trackingService.startTracking();
-      }
+    } else if (result.isTrackingActive) {
+      _trackingService.startTracking();
     }
   }
 
@@ -209,7 +282,8 @@ class _BeaconHomePageState extends State<BeaconHomePage>
             ),
           ],
         ),
-        backgroundColor: success ? const Color(0xFF14B86A) : const Color(0xFFC0392B),
+        backgroundColor:
+            success ? const Color(0xFF14B86A) : const Color(0xFFC0392B),
         behavior: SnackBarBehavior.floating,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
         duration: const Duration(seconds: 4),
