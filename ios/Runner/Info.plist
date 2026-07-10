@@ -45,5 +45,11 @@
 	<true/>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Beacon a besoin de votre position GPS précise pour envoyer votre localisation aux contacts d'urgence lors d'une alerte SOS.</string>
+	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+	<string>Beacon utilise votre position pour le suivi en direct pendant une alerte SOS, même en arrière-plan.</string>
+	<key>NSLocationAlwaysUsageDescription</key>
+	<string>Beacon utilise votre position pour le suivi en direct pendant une alerte SOS, même en arrière-plan.</string>
 </dict>
 </plist>
