@@ -14,7 +14,7 @@ const _sosNotifId = 9001;
 const _sosChannelId = 'beacon_sos_alert';
 
 const _beaconNotifIcon = NotificationIcon(
-  metaDataName: 'com.example.beacon.NOTIFICATION_ICON',
+  metaDataName: 'mg.yotech.beacon.NOTIFICATION_ICON',
   backgroundColor: Color(0xFFF41424),
 );
 
@@ -95,13 +95,16 @@ class BeaconTaskHandler extends TaskHandler {
     _countdown = _countdownTotal;
     _publishCountdown();
 
-    _sosTimer = Timer.periodic(const Duration(seconds: 1), (timer) async {
+    _sosTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
       _countdown--;
 
       if (_countdown <= 0) {
         timer.cancel();
         _sosTimer = null;
-        await _dispatchSos();
+        // Publier countdown=0 AVANT de dispatcher pour que l'UI ne reste
+        // pas bloquée à 1 sur les appareils lents.
+        _publishCountdown();
+        Future.microtask(_dispatchSos);
       } else {
         _publishCountdown();
       }
