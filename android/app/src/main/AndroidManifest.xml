@@ -45,7 +45,7 @@
 
         <!-- Icône de notification Beacon (logo assets/) pour le foreground service. -->
         <meta-data
-            android:name="com.example.beacon.NOTIFICATION_ICON"
+            android:name="mg.yotech.beacon.NOTIFICATION_ICON"
             android:resource="@drawable/ic_stat_beacon" />
         <!-- Don't delete the meta-data below.
              This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->

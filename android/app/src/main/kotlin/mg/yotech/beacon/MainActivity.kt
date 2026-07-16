@@ -1,4 +1,4 @@
-package com.example.beacon
+package mg.yotech.beacon
 
 import io.flutter.embedding.android.FlutterActivity
 
